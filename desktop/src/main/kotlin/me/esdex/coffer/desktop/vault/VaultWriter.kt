@@ -205,11 +205,19 @@ class VaultWriter(
     /**
      * The vault with this computer's operations in, those not back from Telegram yet. The indexer marks an
      * operation applied a moment before it changes the row; a rebuild in that moment shows the old row, and
-     * the change, a moment later, rebuilds again.
+     * the change, a moment later, rebuilds again. A delete stays in till its row is gone: a deleted file
+     * showing again, even for a moment, is what a file manager reads back (VaultWriterTest caught it).
      */
     private suspend fun overlay(): VaultTree {
-        made.removeAll(made.filter { index.opAppliedFrom(it.opId) != null }.toSet())
+        made.removeAll(made.filter { index.opAppliedFrom(it.opId) != null && landed(it) }.toSet())
         return PendingOps.apply(VaultTree.of(index, keys), made.toList())
+    }
+
+    // A deleted row never comes back (a delete wins over everything), so a delete waiting on it is not held for ever.
+    private suspend fun landed(op: Op): Boolean = when (op) {
+        is Op.FileDelete -> index.file(op.fileId) == null
+        is Op.FolderDelete -> index.folder(op.folderId) == null
+        else -> true
     }
 
     private suspend fun rebuild(): Unit = treeLock.withLock {

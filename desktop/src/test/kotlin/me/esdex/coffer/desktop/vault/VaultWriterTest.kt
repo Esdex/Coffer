@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import me.esdex.coffer.core.crypto.Bytes
@@ -16,10 +17,12 @@ import me.esdex.coffer.core.crypto.KeyRing
 import me.esdex.coffer.core.crypto.LocalKeys
 import me.esdex.coffer.core.crypto.SecretKey
 import me.esdex.coffer.core.crypto.format.FileMeta
+import me.esdex.coffer.core.crypto.format.LocalFolder
 import me.esdex.coffer.core.crypto.format.Op
 import me.esdex.coffer.core.crypto.sodium.LazySodiumAdapter
 import me.esdex.coffer.core.index.FileStatus
 import me.esdex.coffer.core.index.InMemoryVaultIndex
+import me.esdex.coffer.core.index.VaultIndex
 import me.esdex.coffer.core.storage.FakeCloud
 import me.esdex.coffer.core.storage.MessageContent
 import me.esdex.coffer.core.sync.Indexer
@@ -112,6 +115,40 @@ class VaultWriterTest {
         indexer.catchUp()
         until("deleted in the index") { ids.all { index.file(it) == null } }
         assertEquals(emptyList<String>(), writer.tree.value.names())
+    }
+
+    @Test
+    fun aDeletedFileNeverComesBackWhileTheIndexCatchesUp() = runBlocking {
+        file("a.txt")
+        file("b.txt")
+        Id.random(sodium).let { index.putFolder(it, keys.local.sealFolder(it, LocalFolder("C", null))) }
+        writer.start()
+        until("listed") { writer.tree.value.names().size == 3 }
+        val tree = writer.tree.value
+        writer.delete(tree["/a.txt"]!!)
+        writer.delete(tree["/b.txt"]!!)
+        writer.delete(tree["/C"]!!)
+        until("sent") { index.ops().isEmpty() && texts() == 1 }
+        // The indexer marks a delete applied, then removes the row: here a long moment between the two, in which
+        // the tree is rebuilt (the index changed). The pending delete has to keep hiding the file till its row goes.
+        val slow = object : VaultIndex by index {
+            override suspend fun removeFile(fileId: Id) {
+                delay(300)
+                index.removeFile(fileId)
+            }
+
+            override suspend fun removeFolder(folderId: Id) {
+                delay(300)
+                index.removeFolder(folderId)
+            }
+        }
+        val seen = mutableSetOf<String>()
+        val watch = launch(Dispatchers.Default) { writer.tree.collect { seen += it.names() } }
+        Indexer(storage, slow, keys).catchUp()
+        until("deleted in the index") { index.files().isEmpty() && index.folders().isEmpty() }
+        delay(200)
+        watch.cancel()
+        assertEquals("never shown again", emptySet<String>(), seen)
     }
 
     @Test
