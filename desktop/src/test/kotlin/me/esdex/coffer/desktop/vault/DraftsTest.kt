@@ -57,13 +57,26 @@ class DraftsTest {
     private val storage = cloud.device()
     private val removed = CopyOnWriteArrayList<String>()
 
+    /** Uploads leave no trace of leaving the queue: as a crash right before that step. */
+    @Volatile private var crashBeforeRemoving = false
+
+    /** The runner stops, cancellable, right after it marked the file whole. */
+    @Volatile private var holdWhenWhole = false
+    private val whole = CompletableDeferred<Unit>()
+
     /** For each draft queued to replace a file: whether its mark was there by then. */
     private val marked = CopyOnWriteArrayList<Boolean>()
     private val inMemory = InMemoryVaultIndex()
     private val index = object : VaultIndex by inMemory {
         override suspend fun removeUpload(uploadId: String) {
             removed += uploadId
-            inMemory.removeUpload(uploadId)
+            if (!crashBeforeRemoving) inMemory.removeUpload(uploadId)
+        }
+
+        override suspend fun setStatus(fileId: me.esdex.coffer.core.crypto.Id, status: FileStatus) {
+            inMemory.setStatus(fileId, status)
+            whole.complete(Unit)
+            if (holdWhenWhole) awaitCancellation()
         }
 
         override suspend fun putUpload(upload: PendingUpload) {
@@ -363,5 +376,78 @@ class DraftsTest {
         val there = elsewhere(session)
         assertEquals(setOf("doc.bin"), there.keys)
         assertArrayEquals(bytes + byteArrayOf(1), there["doc.bin"])
+    }
+
+    @Test
+    fun anUploadWholeInTelegramButCutBeforeItsEndIsFinishedNotTakenBack() = runBlocking {
+        val first = unlock()
+        crashBeforeRemoving = true
+        first.write("new.bin", byteArrayOf(1, 2, 3))
+        until("its copy gone") { copies().isEmpty() && index.files().any { it.status == FileStatus.READY } }
+        first.lock()
+        crashBeforeRemoving = false
+        assertEquals("still queued", 1, index.uploads().size)
+        val again = unlock()
+        settled(again)
+        assertArrayEquals(byteArrayOf(1, 2, 3), elsewhere(again)["new.bin"])
+    }
+
+    @Test
+    fun aDraftOpenedForWritingJustAsItWentUpWholeIsNotWrittenToForNothing() = runBlocking {
+        holdWhenWhole = true
+        val session = unlock()
+        session.write("new.bin", byteArrayOf(1, 2, 3))
+        whole.await()
+        val draft = session.writer.tree.value["/new.bin"] as DriveTree.Draft
+        val opened = runCatching { session.writer.openDraft(draft, write = true, truncate = false) }
+        assertTrue("an app writing there would lose its changes", opened.isFailure)
+        holdWhenWhole = false
+        settled(session)
+        assertArrayEquals(byteArrayOf(1, 2, 3), elsewhere(session)["new.bin"])
+        assertEquals(emptyList<File>(), copies())
+    }
+
+    @Test
+    fun aDraftOpenedForWritingAgainAndAgainWhileItGoesUpLosesNothing() = runBlocking {
+        val session = unlock()
+        var expected = ByteArray(0)
+        session.write("log.bin", expected)
+        repeat(20) { round ->
+            val draft = session.writer.tree.value["/log.bin"]
+            if (draft is DriveTree.Draft) {
+                // Read, as a thumbnailer does, then written to, as its app does.
+                session.writer.openDraft(draft, write = false, truncate = false).close()
+                delay(Random(round).nextLong(0, 40))
+                val file = runCatching { session.writer.openDraft(draft, write = true, truncate = false) }.getOrNull() ?: return@repeat
+                val more = byteArrayOf(round.toByte())
+                file.write!!(expected.size.toLong(), more, 1)
+                expected += more
+                file.close()
+            } else if (draft is DriveTree.File) {
+                val file = session.writer.editFile(draft, truncate = false)
+                val more = byteArrayOf(round.toByte())
+                file.write!!(expected.size.toLong(), more, 1)
+                expected += more
+                file.close()
+            }
+            delay(Random(round + 100).nextLong(1_500, 2_600))
+        }
+        settled(session)
+        assertArrayEquals(expected, elsewhere(session)["log.bin"])
+    }
+
+    @Test
+    fun aRenameWhileItGoesUpOutlivesALockRightAtItsEnd() = runBlocking {
+        holdWhenWhole = true
+        val first = unlock()
+        first.write("old name.bin", byteArrayOf(1, 2, 3))
+        whole.await()
+        val root = first.writer.tree.value["/"] as DriveTree.Folder
+        first.writer.move(first.writer.tree.value["/old name.bin"]!!, root, "old name.bin", root, "new name.bin", replacing = null)
+        first.lock()
+        holdWhenWhole = false
+        val again = unlock()
+        settled(again)
+        assertEquals(setOf("new name.bin"), elsewhere(again).keys)
     }
 }

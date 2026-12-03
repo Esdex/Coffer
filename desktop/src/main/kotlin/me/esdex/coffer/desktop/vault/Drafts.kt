@@ -1,6 +1,7 @@
 package me.esdex.coffer.desktop.vault
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -18,6 +19,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.esdex.coffer.core.crypto.Id
 import me.esdex.coffer.core.crypto.format.LocalUpload
+import me.esdex.coffer.core.index.FileStatus
 import me.esdex.coffer.core.index.IndexedFile
 import me.esdex.coffer.core.index.PendingUpload
 import me.esdex.coffer.core.index.VaultIndex
@@ -114,7 +116,8 @@ class Drafts(
         dir.listFiles { file -> file.name.endsWith(FILLING) }?.forEach { it.delete() }
         dir.listFiles { file -> file.name.endsWith(WRITING) && !file(file.name.removeSuffix(WRITING)).exists() }?.forEach { it.delete() }
         for (upload in index.uploads()) {
-            if (file(upload.uploadId).exists()) ready.trySend(upload.uploadId) else discard(upload)
+            // Whole in Telegram, its copy gone, the end cut short: it is finished, not taken back.
+            if (file(upload.uploadId).exists() || whole(upload)) ready.trySend(upload.uploadId) else discard(upload)
         }
         scope.launch { for (uploadId in ready) uploadWhenIdle(uploadId) }
     }
@@ -154,8 +157,7 @@ class Drafts(
         // Opened twice at once: the second waited for the first one's copy, and opens that draft rather than a second
         // one, which made two files of one name (audit 4, IND1-19).
         index.uploads().firstOrNull { it.replaces == fileId && file(it.uploadId).exists() }?.let { draft ->
-            takeBack(draft.uploadId)
-            return@withLock handle(draft.uploadId, write = true, truncate = truncate)
+            return@withLock reserved(draft.uploadId, write = true, truncate = truncate)
         }
         val indexed = checkNotNull(index.file(fileId)) { "the file is gone" }
         val meta = checkNotNull(keys.local.openFileMeta(fileId, indexed.sealedMeta)) { "the file does not open" }
@@ -207,15 +209,35 @@ class Drafts(
     private fun newId() = Id.random(keys.sodium).toByteArray().joinToString("") { "%02x".format(it) }
 
     /** [draft] open; for writing too if [write], emptied first if [truncate]. */
-    suspend fun open(draft: DriveTree.Draft, write: Boolean, truncate: Boolean): OpenFile {
-        if (write) takeBack(draft.uploadId)
-        return handle(draft.uploadId, write, truncate)
+    suspend fun open(draft: DriveTree.Draft, write: Boolean, truncate: Boolean): OpenFile = reserved(draft.uploadId, write, truncate)
+
+    /**
+     * Opens the draft [uploadId], counted as open before an upload of it is taken back: one starting meanwhile sees it
+     * and waits, where it went up under the app and deleted the copy it wrote on (audit 4, IND1-4). One that went up
+     * whole meanwhile has no copy left to open: the app gets an error, not a file whose changes go nowhere.
+     */
+    private suspend fun reserved(uploadId: String, write: Boolean, truncate: Boolean): OpenFile {
+        val state = state(uploadId)
+        state.open.incrementAndGet()
+        return try {
+            if (write) takeBack(uploadId)
+            handle(uploadId, write, truncate, counted = true)
+        } catch (e: Throwable) {
+            if (state.open.decrementAndGet() == 0) idle(uploadId)
+            throw e
+        }
     }
 
     /** Sets the draft's size, as truncate(2) does on a closed file. */
     suspend fun resize(draft: DriveTree.Draft, size: Long) {
-        takeBack(draft.uploadId)
-        FileChannel.open(file(draft.uploadId).toPath(), StandardOpenOption.WRITE).use { it.truncateOrExtend(size) }
+        val state = state(draft.uploadId)
+        state.open.incrementAndGet()
+        try {
+            takeBack(draft.uploadId)
+            FileChannel.open(file(draft.uploadId).toPath(), StandardOpenOption.WRITE).use { it.truncateOrExtend(size) }
+        } finally {
+            state.open.decrementAndGet()
+        }
         idle(draft.uploadId)
         changed()
     }
@@ -267,7 +289,8 @@ class Drafts(
     /** The same upload, as far as it got, to go where [wanted] says. */
     private fun PendingUpload.going(wanted: Wanted) = PendingUpload(uploadId, wanted.sealed, fileId, captions, abandonOp, wanted.replaces)
 
-    private fun handle(uploadId: String, write: Boolean, truncate: Boolean, writing: Boolean = false): OpenFile {
+    /** [counted]: already counted as open, by [reserved]. */
+    private fun handle(uploadId: String, write: Boolean, truncate: Boolean, writing: Boolean = false, counted: Boolean = false): OpenFile {
         val state = state(uploadId)
         val writer = Any()
         var failed = false
@@ -286,10 +309,16 @@ class Drafts(
                 throw e
             }
         }
-        state.open.incrementAndGet()
+        if (!counted) state.open.incrementAndGet()
         state.quiet?.cancel()
         val options = if (write) setOf(StandardOpenOption.READ, StandardOpenOption.WRITE) else setOf(StandardOpenOption.READ)
-        val channel = FileChannel.open(file(uploadId).toPath(), options)
+        val channel = try {
+            FileChannel.open(file(uploadId).toPath(), options)
+        } catch (e: Exception) {
+            // Not open after all: counted, it would never be idle and go up.
+            if (!counted) state.open.decrementAndGet()
+            throw e
+        }
         if (writing) begin()
         if (truncate) change { channel.truncate(0) }
         return OpenFile(
@@ -331,11 +360,18 @@ class Drafts(
         running.join()
     }
 
+    // The job is known before the count is read, and an open counts itself before it looks for the job ([reserved]):
+    // of an upload starting and an app opening at once, one always sees the other.
     private suspend fun uploadWhenIdle(uploadId: String) {
         val state = state(uploadId)
-        if (state.open.get() > 0) return
-        val job = scope.launch { upload(uploadId) }
+        val job = scope.launch(start = CoroutineStart.LAZY) { upload(uploadId) }
         state.upload = job
+        if (state.open.get() > 0) {
+            state.upload = null
+            job.cancel()
+            return
+        }
+        job.start()
         job.join()
         state.upload = null
     }
@@ -351,6 +387,7 @@ class Drafts(
         while (true) {
             val queued = index.uploads().find { it.uploadId == uploadId } ?: return
             val request = keys.local.openUpload(uploadId, queued.sealedRequest) ?: return discard(queued)
+            if (whole(queued)) return finish(uploadId, queued, wantedOf(request, queued))
             val copy = file(uploadId)
             if (!copy.exists()) return discard(queued)
             if (mark(uploadId).exists() && state(uploadId).open.get() == 0) {
@@ -371,21 +408,22 @@ class Drafts(
                 try {
                     log("uploading a file of ${copy.length()} bytes")
                     val name = wantedOf(request, queued).request.name
-                    UploadRunner(keys.sodium, storage(), index, File(dir, TEMP)).run(upload, transfer, source) { done, total, stage ->
+                    UploadRunner(keys.sodium, storage(), keeping, File(dir, TEMP)).run(upload, transfer, source) { done, total, stage ->
                         progressFlow.update { it + (uploadId to Progress(name, done, total, stage)) }
                     }
                 } finally {
                     transfer.close()
                 }
-                copy.delete()
-                mark(uploadId).delete()
-                val wanted = states.remove(uploadId)?.wanted ?: Wanted(request, queued.replaces, queued.sealedRequest)
-                log("uploaded")
-                afterUpload(checkNotNull(upload.fileId), upload, wanted)
-                return
+                return finish(uploadId, upload, wantedOf(request, queued))
             } catch (e: CancellationException) {
                 val wanted = wantedOf(request, queued)
                 withContext(NonCancellable) {
+                    // Whole already, the take-back too late: finished, not taken back.
+                    val now = index.uploads().find { it.uploadId == uploadId }
+                    if (now != null && whole(now)) {
+                        runCatching { finish(uploadId, now, wanted) }.onFailure { log("finishing an upload failed (${it.javaClass.simpleName})") }
+                        return@withContext
+                    }
                     // Taken back to be written again: what went up is deleted, and it waits in the queue as it was.
                     // Locked: it stays there as far as it got and goes on after the unlock. Neither needs the keys,
                     // which a lock has wiped already (audit 4, D4-1).
@@ -393,7 +431,7 @@ class Drafts(
                 }
                 throw e
             } catch (_: SourceChangedException) {
-                // The runner took it out of the queue; it goes back in, to go up as it is now.
+                // The runner took back what went up; it waits again, to go up as it is now.
                 putWaiting(uploadId, wantedOf(request, queued))
             } catch (e: FloodWaitException) {
                 log("Telegram asks to wait ${e.seconds} s before the next upload")
@@ -411,6 +449,28 @@ class Drafts(
             }
             changed()
         }
+    }
+
+    /** Its file whole in Telegram: the upload ended, and only what comes after may be left. */
+    private suspend fun whole(upload: PendingUpload) = upload.fileId?.let { index.file(it)?.status } == FileStatus.READY
+
+    /**
+     * After the upload: the copy goes, what changed while it went up is queued, and only then the upload leaves the
+     * queue, its one lasting record of a name, folder or file to replace that came meanwhile (audit 4, IND1-16).
+     * Cut short anywhere, it is done again from the start ([start], [attempts]); a lock leaves the row for the unlock.
+     */
+    private suspend fun finish(uploadId: String, upload: PendingUpload, wanted: Wanted) = withContext(NonCancellable) {
+        file(uploadId).delete()
+        mark(uploadId).delete()
+        states.remove(uploadId)
+        log("uploaded")
+        afterUpload(checkNotNull(upload.fileId), upload, wanted)
+        index.removeUpload(uploadId)
+    }
+
+    // The runner's index: the upload stays in the queue until [finish] takes it out.
+    private val keeping = object : VaultIndex by index {
+        override suspend fun removeUpload(uploadId: String) = Unit
     }
 
     private fun wantedOf(request: LocalUpload, queued: PendingUpload) =
@@ -444,8 +504,11 @@ class Drafts(
         putWaiting(uploadId, wanted)
     }
 
-    /** Held deletes of replaced files, packed now that no replacing upload is left (see [OpQueue.sealHeld]). */
-    suspend fun sealHeld(queue: OpQueue) = queue.sealHeld(keys, clock = clock)
+    /**
+     * Held deletes of replaced files, packed now that no replacing upload is left (see [OpQueue.sealHeld]) but [ending],
+     * whose row stays in the queue until it is through.
+     */
+    suspend fun sealHeld(queue: OpQueue, ending: String? = null) = queue.sealHeld(keys, failed = setOfNotNull(ending), clock = clock)
 
     private companion object {
         const val QUIET_MS = 2_000L

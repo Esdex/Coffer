@@ -190,7 +190,7 @@ class VaultWriter(
             if (replaces != null && replaces != uploaded.replaces && index.file(replaces) != null) {
                 OpQueue(index).hold(replaces, index.parts(replaces).values.toList())
             }
-            drafts.sealHeld(OpQueue(noting))
+            drafts.sealHeld(OpQueue(noting), ending = uploaded.uploadId)
         }
     }
 
