@@ -168,7 +168,8 @@ class VaultWriter(
      * not take any more, goes as operations; the replaced files' deletes, held till now, are packed.
      */
     private suspend fun uploaded(fileId: Id, uploaded: PendingUpload, now: Drafts.Wanted) {
-        val sent = keys.local.openUpload(uploaded.uploadId, uploaded.sealedRequest)
+        // As its captions have it, not as the queue does: a lock in between keeps the queue's newer name (audit 4, D4-1).
+        val sent = index.file(fileId)?.let { keys.local.openFileMeta(fileId, it.sealedMeta) }
         edit { ops ->
             if (sent != null && sent.folderId != now.request.folderId) ops.moveFile(fileId, now.request.folderId)
             if (sent != null && sent.name != now.request.name) ops.renameFile(fileId, now.request.name)

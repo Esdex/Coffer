@@ -1,0 +1,197 @@
+package me.esdex.coffer.desktop.vault
+
+import com.goterl.lazysodium.LazySodiumJava
+import com.goterl.lazysodium.SodiumJava
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import me.esdex.coffer.core.crypto.KeyRing
+import me.esdex.coffer.core.crypto.LocalKeys
+import me.esdex.coffer.core.crypto.SecretKey
+import me.esdex.coffer.core.crypto.sodium.LazySodiumAdapter
+import me.esdex.coffer.core.index.FileStatus
+import me.esdex.coffer.core.index.InMemoryVaultIndex
+import me.esdex.coffer.core.index.VaultIndex
+import me.esdex.coffer.core.storage.FakeCloud
+import me.esdex.coffer.core.storage.StorageBackend
+import me.esdex.coffer.core.sync.DownloadRunner
+import me.esdex.coffer.core.sync.Indexer
+import me.esdex.coffer.core.sync.VaultKeys
+import me.esdex.coffer.core.sync.transferKeys
+import me.esdex.coffer.desktop.drive.DriveTree
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.file.Files
+import java.security.SecureRandom
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.random.Random
+
+/**
+ * Drafts cut short by a lock or a broken connection (audit 4): the keys closed and the session cancelled, as a lock
+ * does it, then the vault opened again with keys of its own. What came of it is read from a second device.
+ */
+class DraftsTest {
+    private val sodium = LazySodiumAdapter(LazySodiumJava(SodiumJava()))
+    private val master = ByteArray(32).also(SecureRandom()::nextBytes)
+    private val cloud = FakeCloud()
+    private val storage = cloud.device()
+    private val removed = CopyOnWriteArrayList<String>()
+    private val inMemory = InMemoryVaultIndex()
+    private val index = object : VaultIndex by inMemory {
+        override suspend fun removeUpload(uploadId: String) {
+            removed += uploadId
+            inMemory.removeUpload(uploadId)
+        }
+    }
+    private val dir = Files.createTempDirectory("drafts").toFile()
+    private val sessions = mutableListOf<Session>()
+
+    /** The vault open once, until [lock]. */
+    private inner class Session(storage: StorageBackend) {
+        private val ring: KeyRing
+        private val local: SecretKey
+        val keys: VaultKeys
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        init {
+            SecretKey.adopt(master.copyOf()).use {
+                ring = KeyRing.derive(sodium, it)
+                local = LocalKeys.derive(sodium, it)
+            }
+            keys = VaultKeys(sodium, ring.metaKey, ring.indexKey, ring.wrapKey, local)
+        }
+
+        val writer = VaultWriter(scope, index, keys, { storage }, dir)
+
+        suspend fun lock() {
+            ring.close()
+            local.close()
+            scope.coroutineContext.job.cancelAndJoin()
+        }
+
+        suspend fun file(path: String): DriveTree.File {
+            until("$path listed") { writer.tree.value[path] is DriveTree.File }
+            return writer.tree.value[path] as DriveTree.File
+        }
+    }
+
+    private suspend fun unlock(storage: StorageBackend = this.storage) = Session(storage).also {
+        sessions += it
+        it.writer.start()
+    }
+
+    @After
+    fun stop() {
+        sessions.forEach { it.scope.cancel() }
+        dir.deleteRecursively()
+    }
+
+    private suspend fun until(what: String, check: suspend () -> Boolean) = try {
+        withTimeout(15_000) { while (!check()) delay(20) }
+    } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+        throw AssertionError("never: $what", e)
+    }
+
+    private fun copies() = dir.walkTopDown().filter { it.isFile }.toList()
+
+    private suspend fun settled(session: Session) {
+        until("all sent") { index.uploads().isEmpty() && index.ops().isEmpty() && copies().isEmpty() }
+        Indexer(storage, index, session.keys).catchUp()
+        // What changed while a file went up is queued a moment after it.
+        delay(300)
+        until("all sent") { index.ops().isEmpty() }
+    }
+
+    /** The vault as a second device downloads it: names and content. */
+    private suspend fun elsewhere(session: Session): Map<String, ByteArray> {
+        val there = cloud.device()
+        val thereIndex = InMemoryVaultIndex()
+        Indexer(there, thereIndex, session.keys).catchUp()
+        return thereIndex.files().filter { it.status == FileStatus.READY }.associate { file ->
+            val out = ByteArrayOutputStream()
+            DownloadRunner(sodium, there, thereIndex).run(file.fileId, session.keys.transferKeys(file.fileId, file.sealedMeta)!!, out)
+            session.keys.local.openFileMeta(file.fileId, file.sealedMeta)!!.name to out.toByteArray()
+        }
+    }
+
+    private suspend fun Session.write(name: String, bytes: ByteArray) = writer.createFile(null, name).use { it.write!!(0, bytes, bytes.size) }
+
+    private fun held(started: CompletableDeferred<Unit>) = object : StorageBackend by storage {
+        override suspend fun sendBlob(
+            file: File,
+            caption: String,
+            onProgress: (me.esdex.coffer.core.storage.Progress) -> Unit,
+        ): me.esdex.coffer.core.storage.StoredMessage {
+            started.complete(Unit)
+            awaitCancellation()
+        }
+    }
+
+    @Test
+    fun aFileGoingUpWhenTheVaultLocksGoesUpAfterTheUnlock() = runBlocking {
+        val bytes = Random(1).nextBytes(100_000)
+        val started = CompletableDeferred<Unit>()
+        val first = unlock(held(started))
+        first.write("new.bin", bytes)
+        withTimeout(15_000) { started.await() }
+        first.lock()
+        assertEquals("still queued", 1, index.uploads().size)
+        val again = unlock()
+        settled(again)
+        val there = elsewhere(again)
+        assertEquals(setOf("new.bin"), there.keys)
+        assertArrayEquals(bytes, there["new.bin"])
+    }
+
+    @Test
+    fun aRenameWhileItGoesUpOutlivesALock() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val first = unlock(held(started))
+        first.write("old name.bin", byteArrayOf(1, 2, 3))
+        withTimeout(15_000) { started.await() }
+        val root = first.writer.tree.value["/"] as DriveTree.Folder
+        first.writer.move(first.writer.tree.value["/old name.bin"]!!, root, "old name.bin", root, "new name.bin", replacing = null)
+        first.lock()
+        val again = unlock()
+        settled(again)
+        assertEquals(setOf("new name.bin"), elsewhere(again).keys)
+    }
+
+    @Test
+    fun anUploadPreparedWithNoFileInTheIndexIsPreparedAgain() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val first = unlock(held(started))
+        first.write("new.bin", byteArrayOf(1, 2, 3))
+        withTimeout(15_000) { started.await() }
+        first.lock()
+        // As a lock between the two writes of UploadPreparer leaves it.
+        index.removeFile(index.uploads().single().fileId!!)
+        val again = unlock()
+        settled(again)
+        assertEquals(setOf("new.bin"), elsewhere(again).keys)
+    }
+
+    @Test
+    fun aDraftTakenBackIsNeverOutOfTheQueue() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val session = unlock(held(started))
+        session.write("new.bin", byteArrayOf(1, 2, 3))
+        withTimeout(15_000) { started.await() }
+        session.writer.openDraft(session.writer.tree.value["/new.bin"] as DriveTree.Draft, write = true, truncate = false).use {
+            assertEquals(emptyList<String>(), removed.toList())
+            assertEquals("waits from its start", null, index.uploads().single().fileId)
+        }
+    }
+}

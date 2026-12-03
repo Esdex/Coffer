@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -63,8 +64,11 @@ class Drafts(
     private val afterUpload: suspend (fileId: Id, uploaded: PendingUpload, now: Wanted) -> Unit,
     private val changed: suspend () -> Unit,
 ) {
-    /** Where a draft is to go, as last asked: kept here too, as the runner takes its upload out of the queue. */
-    class Wanted(val request: LocalUpload, val replaces: Id?)
+    /**
+     * Where a draft is to go, as last asked: kept here too, as the runner takes its upload out of the queue.
+     * [sealed] is [request] as the queue keeps it, made while the key was there: a lock may come before it goes back.
+     */
+    class Wanted(val request: LocalUpload, val replaces: Id?, val sealed: ByteArray)
 
     private class State {
         val open = AtomicInteger()
@@ -110,7 +114,8 @@ class Drafts(
         val uploadId = Id.random(keys.sodium).toByteArray().joinToString("") { "%02x".format(it) }
         dir.mkdirs()
         check(file(uploadId).createNewFile()) { "a draft's copy exists already" }
-        put(uploadId, LocalUpload(file(uploadId).toURI().toString(), name, mimeOf(name), folderId), replaces = replaces)
+        val request = LocalUpload(file(uploadId).toURI().toString(), name, mimeOf(name), folderId)
+        putWaiting(uploadId, Wanted(request, replaces, keys.local.sealUpload(uploadId, request)))
         handle(uploadId, write = true, truncate = false)
     }.also { changed() }
 
@@ -162,9 +167,10 @@ class Drafts(
         lock.withLock {
             val upload = index.uploads().find { it.uploadId == draft.uploadId } ?: return@withLock
             val request = keys.local.openUpload(upload.uploadId, upload.sealedRequest) ?: return@withLock
-            val wanted = Wanted(request.copy(name = name, mime = mimeOf(name), folderId = folderId), replaces ?: upload.replaces)
+            val moved = request.copy(name = name, mime = mimeOf(name), folderId = folderId)
+            val wanted = Wanted(moved, replaces ?: upload.replaces, keys.local.sealUpload(upload.uploadId, moved))
             state(upload.uploadId).wanted = wanted
-            put(upload.uploadId, wanted.request, upload.fileId, upload.captions, upload.abandonOp, wanted.replaces)
+            index.putUpload(upload.going(wanted))
         }
         changed()
     }
@@ -185,14 +191,12 @@ class Drafts(
         }
     }
 
-    private suspend fun put(
-        uploadId: String,
-        request: LocalUpload,
-        fileId: Id? = null,
-        captions: List<String> = emptyList(),
-        abandonOp: String? = null,
-        replaces: Id? = null,
-    ) = index.putUpload(PendingUpload(uploadId, keys.local.sealUpload(uploadId, request), fileId, captions, abandonOp, replaces))
+    /** In the queue from its start, nothing of it sent. */
+    private suspend fun putWaiting(uploadId: String, wanted: Wanted) =
+        index.putUpload(PendingUpload(uploadId, wanted.sealed, null, emptyList(), null, wanted.replaces))
+
+    /** The same upload, as far as it got, to go where [wanted] says. */
+    private fun PendingUpload.going(wanted: Wanted) = PendingUpload(uploadId, wanted.sealed, fileId, captions, abandonOp, wanted.replaces)
 
     private fun handle(uploadId: String, write: Boolean, truncate: Boolean): OpenFile {
         val state = state(uploadId)
@@ -260,15 +264,16 @@ class Drafts(
                 override fun open() = copy.inputStream()
             }
             try {
-                val (upload, transfer) = if (queued.fileId == null) {
+                // Prepared, but with no file in the index: a lock came between the two, so it is prepared again.
+                val begun = queued.fileId?.let { index.file(it) }
+                val (upload, transfer) = if (begun == null) {
                     UploadPreparer(keys, index, padSizes = true, clock).prepare(queued, request, source).let { it.upload to it.keys }
                 } else {
-                    val fileId = checkNotNull(queued.fileId)
-                    queued to checkNotNull(keys.transferKeys(fileId, checkNotNull(index.file(fileId)).sealedMeta))
+                    queued to checkNotNull(keys.transferKeys(begun.fileId, begun.sealedMeta))
                 }
                 try {
                     log("uploading a file of ${copy.length()} bytes")
-                    val name = wantedOf(uploadId, request, queued.replaces).request.name
+                    val name = wantedOf(request, queued).request.name
                     UploadRunner(keys.sodium, storage(), index, File(dir, TEMP)).run(upload, transfer, source) { done, total, stage ->
                         progressFlow.update { it + (uploadId to Progress(name, done, total, stage)) }
                     }
@@ -276,18 +281,22 @@ class Drafts(
                     transfer.close()
                 }
                 copy.delete()
-                val wanted = states.remove(uploadId)?.wanted ?: Wanted(request, queued.replaces)
+                val wanted = states.remove(uploadId)?.wanted ?: Wanted(request, queued.replaces, queued.sealedRequest)
                 log("uploaded")
                 afterUpload(checkNotNull(upload.fileId), upload, wanted)
                 return
             } catch (e: CancellationException) {
-                // Taken back to be written again: what went up is deleted, and it waits in the queue as it was.
-                withContext(NonCancellable) { requeue(uploadId, wantedOf(uploadId, request, queued.replaces)) }
+                val wanted = wantedOf(request, queued)
+                withContext(NonCancellable) {
+                    // Taken back to be written again: what went up is deleted, and it waits in the queue as it was.
+                    // Locked: it stays there as far as it got and goes on after the unlock. Neither needs the keys,
+                    // which a lock has wiped already (audit 4, D4-1).
+                    if (scope.isActive) requeue(uploadId, wanted) else index.uploads().find { it.uploadId == uploadId }?.let { index.putUpload(it.going(wanted)) }
+                }
                 throw e
             } catch (_: SourceChangedException) {
                 // The runner took it out of the queue; it goes back in, to go up as it is now.
-                val wanted = wantedOf(uploadId, request, queued.replaces)
-                put(uploadId, wanted.request, replaces = wanted.replaces)
+                putWaiting(uploadId, wantedOf(request, queued))
             } catch (e: FloodWaitException) {
                 log("Telegram asks to wait ${e.seconds} s before the next upload")
                 delay(e.seconds * 1000L)
@@ -306,14 +315,19 @@ class Drafts(
         }
     }
 
-    private fun wantedOf(uploadId: String, request: LocalUpload, replaces: Id?) = states[uploadId]?.wanted ?: Wanted(request, replaces)
+    private fun wantedOf(request: LocalUpload, queued: PendingUpload) =
+        states[queued.uploadId]?.wanted ?: Wanted(request, queued.replaces, queued.sealedRequest)
 
     private suspend fun requeue(uploadId: String, wanted: Wanted) {
         val upload = index.uploads().find { it.uploadId == uploadId } ?: return
         if (upload.fileId == null) return
-        runCatching { UploadRunner(keys.sodium, storage(), index, File(dir, TEMP)).cancel(upload) }
+        // Not out of the queue for a moment: a crash right then would leave a copy nothing knows of.
+        val queue = object : VaultIndex by index {
+            override suspend fun removeUpload(uploadId: String) = Unit
+        }
+        runCatching { UploadRunner(keys.sodium, storage(), queue, File(dir, TEMP)).cancel(upload) }
             .onFailure { log("taking back an upload failed (${it.javaClass.simpleName})") }
-        put(uploadId, wanted.request, replaces = wanted.replaces)
+        putWaiting(uploadId, wanted)
     }
 
     /** Held deletes of replaced files, packed now that no replacing upload is left (see [OpQueue.sealHeld]). */
