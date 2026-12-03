@@ -56,6 +56,8 @@ import kotlin.system.exitProcess
  * is left in the home folder.
  */
 fun main() {
+    // Before any key is in memory.
+    CoreDumps.forbid()
     nameWindows(BuildInfo.variant.application)
     // Before the keyring and TDLib: a second start only asks the first to come forward.
     val instance = when (val claim = SingleInstance.claim(BuildInfo.variant.application)) {
