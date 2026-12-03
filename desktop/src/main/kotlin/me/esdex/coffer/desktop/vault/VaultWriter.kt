@@ -97,7 +97,11 @@ class VaultWriter(
         // What an earlier session queued shows the same way; taken before anything is sent.
         made.addAll(0, PendingOps.of(index.ops(), keys))
         scope.launch {
-            combine(index.observeFiles(), index.observeFolders(), index.observeOps(), index.observeUploads()) { _, _, _, _ -> }.collect { rebuild() }
+            combine(index.observeFiles(), index.observeFolders(), index.observeOps(), index.observeUploads()) { _, _, _, _ -> }.collect {
+                rebuild()
+                // The drafts queue operations of their own, the deletes of what they take back.
+                wake.trySend(Unit)
+            }
         }
         scope.launch { for (signal in wake) sendQueue() }
         // What an earlier session left in the queue goes now, uploads too.

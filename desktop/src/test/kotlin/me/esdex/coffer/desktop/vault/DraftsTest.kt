@@ -450,4 +450,49 @@ class DraftsTest {
         settled(again)
         assertEquals(setOf("new name.bin"), elsewhere(again).keys)
     }
+
+    @Test
+    fun whatWentUpOfAnUploadTakenBackOfflineIsDeletedOnceTheNetworkIsBack() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val first = unlock(held(started))
+        first.write("new.bin", byteArrayOf(1, 2, 3))
+        withTimeout(15_000) { started.await() }
+        first.lock()
+        // A part already in Telegram, and the copy gone: taken back at the next start.
+        val fileId = index.uploads().single().fileId!!
+        val part = cloud.postBlobOfSize("a part", 10).id
+        index.putPart(fileId, 0, part)
+        copies().forEach { it.delete() }
+        val offline = object : StorageBackend by storage {
+            override suspend fun sendText(text: String): StoredMessage = throw StorageException("no network")
+            override suspend fun delete(ids: Collection<MessageId>) = throw StorageException("no network")
+        }
+        val second = unlock(offline)
+        until("taken back without the network") { index.uploads().isEmpty() }
+        assertEquals("its delete waits in the queue", listOf(listOf(part)), index.ops().map { it.parts })
+        second.lock()
+        val third = unlock()
+        until("deleted") { index.ops().isEmpty() }
+        assertTrue("the part is gone", cloud.allMessages().none { it.id == part })
+        settled(third)
+    }
+
+    @Test
+    fun aDraftOpenedForWritingWhileItsUploadWaitsToTryAgainIsTakenBack() = runBlocking {
+        val failed = CompletableDeferred<Unit>()
+        val failing = object : StorageBackend by storage {
+            override suspend fun sendBlob(file: File, caption: String, onProgress: (Progress) -> Unit): StoredMessage {
+                failed.complete(Unit)
+                throw StorageException("refused")
+            }
+        }
+        val session = unlock(failing)
+        session.write("new.bin", byteArrayOf(1, 2, 3))
+        failed.await()
+        delay(200)
+        assertTrue("prepared, waiting to try again", index.uploads().single().fileId != null)
+        session.writer.openDraft(session.writer.tree.value["/new.bin"] as DriveTree.Draft, write = true, truncate = false).use {
+            assertEquals("taken back", null, index.uploads().single().fileId)
+        }
+    }
 }

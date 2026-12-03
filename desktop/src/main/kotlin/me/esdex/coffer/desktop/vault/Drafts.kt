@@ -26,6 +26,8 @@ import me.esdex.coffer.core.index.VaultIndex
 import me.esdex.coffer.core.storage.FloodWaitException
 import me.esdex.coffer.core.storage.StorageBackend
 import me.esdex.coffer.core.storage.StorageException
+import me.esdex.coffer.core.index.OpMessage
+import me.esdex.coffer.core.sync.OpKind
 import me.esdex.coffer.core.sync.OpQueue
 import me.esdex.coffer.core.sync.SourceChangedException
 import me.esdex.coffer.core.sync.TransferStage
@@ -274,8 +276,7 @@ class Drafts(
 
     private suspend fun discard(upload: PendingUpload) {
         withContext(NonCancellable) {
-            runCatching { UploadRunner(keys.sodium, storage(), index, File(dir, TEMP)).cancel(upload) }
-                .onFailure { log("taking back an upload failed (${it.javaClass.simpleName})") }
+            takeBackSent(upload)
             index.removeUpload(upload.uploadId)
             file(upload.uploadId).delete()
             mark(upload.uploadId).delete()
@@ -397,7 +398,7 @@ class Drafts(
             val source = object : UploadSource {
                 override fun open() = copy.inputStream()
             }
-            try {
+            val wait = try {
                 // Prepared, but with no file in the index: a lock came between the two, so it is prepared again.
                 val begun = queued.fileId?.let { index.file(it) }
                 val (upload, transfer) = if (begun == null) {
@@ -416,38 +417,34 @@ class Drafts(
                 }
                 return finish(uploadId, upload, wantedOf(request, queued))
             } catch (e: CancellationException) {
-                val wanted = wantedOf(request, queued)
-                withContext(NonCancellable) {
-                    // Whole already, the take-back too late: finished, not taken back.
-                    val now = index.uploads().find { it.uploadId == uploadId }
-                    if (now != null && whole(now)) {
-                        runCatching { finish(uploadId, now, wanted) }.onFailure { log("finishing an upload failed (${it.javaClass.simpleName})") }
-                        return@withContext
-                    }
-                    // Taken back to be written again: what went up is deleted, and it waits in the queue as it was.
-                    // Locked: it stays there as far as it got and goes on after the unlock. Neither needs the keys,
-                    // which a lock has wiped already (audit 4, D4-1).
-                    if (scope.isActive) requeue(uploadId, wanted) else index.uploads().find { it.uploadId == uploadId }?.let { index.putUpload(it.going(wanted)) }
-                }
+                takenBack(uploadId, wantedOf(request, queued))
                 throw e
             } catch (_: SourceChangedException) {
-                // The runner took back what went up; it waits again, to go up as it is now.
+                // Changed under it: what went up is taken back (the runner may have, or found it shorter than what went
+                // up already and left that), and it waits again, to go up as it is now.
+                requeue(uploadId, wantedOf(request, queued))
                 putWaiting(uploadId, wantedOf(request, queued))
+                0L
             } catch (e: FloodWaitException) {
                 log("Telegram asks to wait ${e.seconds} s before the next upload")
-                delay(e.seconds * 1000L)
+                e.seconds * 1000L
             } catch (e: StorageException) {
                 log("an upload failed (${e.javaClass.simpleName}); trying again")
-                delay(pause)
-                pause = minOf(pause * 2, MAX_RETRY_MS)
+                pause.also { pause = minOf(pause * 2, MAX_RETRY_MS) }
             } catch (e: Exception) {
                 // Anything else, a row gone under it for one: tried again from what the index says then,
                 // rather than left to wait for the next start.
                 log("an upload stopped (${e.javaClass.simpleName}); trying again")
-                delay(pause)
-                pause = minOf(pause * 2, MAX_RETRY_MS)
+                pause.also { pause = minOf(pause * 2, MAX_RETRY_MS) }
             }
             changed()
+            // Taken back while it waits as well, where a take-back in the pause left it as it was.
+            try {
+                delay(wait)
+            } catch (e: CancellationException) {
+                takenBack(uploadId, wantedOf(request, queued))
+                throw e
+            }
         }
     }
 
@@ -496,12 +493,37 @@ class Drafts(
         val upload = index.uploads().find { it.uploadId == uploadId } ?: return
         if (upload.fileId == null) return
         // Not out of the queue for a moment: a crash right then would leave a copy nothing knows of.
-        val queue = object : VaultIndex by index {
-            override suspend fun removeUpload(uploadId: String) = Unit
-        }
-        runCatching { UploadRunner(keys.sodium, storage(), queue, File(dir, TEMP)).cancel(upload) }
-            .onFailure { log("taking back an upload failed (${it.javaClass.simpleName})") }
+        takeBackSent(upload)
         putWaiting(uploadId, wanted)
+    }
+
+    /**
+     * What went up of [upload] is deleted by way of the queue of operations, as any delete: it outlives a refusal, a
+     * pause Telegram asks for and the app, and waits for the network without holding anyone up. Taken back straight
+     * from here, a refused delete left its parts in Telegram, and no network hung the app (audit 4, IND1-17).
+     */
+    private suspend fun takeBackSent(upload: PendingUpload) {
+        val fileId = upload.fileId ?: return
+        val parts = index.parts(fileId).values.toList()
+        val op = upload.abandonOp
+        if (parts.isNotEmpty() && op != null) {
+            OpQueue(index).enqueue(OpKind.DELETE, listOf(OpMessage(op, 1, deletedFiles = listOf(fileId), parts = parts)))
+        }
+        index.removeFile(fileId)
+    }
+
+    /**
+     * Taken back to be written again: what went up is deleted, and it waits in the queue as it was. Locked: it stays
+     * there as far as it got and goes on after the unlock. Neither needs the keys, which a lock has wiped already
+     * (audit 4, D4-1). Whole already, the take-back too late: finished, not taken back.
+     */
+    private suspend fun takenBack(uploadId: String, wanted: Wanted) = withContext(NonCancellable) {
+        val now = index.uploads().find { it.uploadId == uploadId } ?: return@withContext
+        when {
+            whole(now) -> runCatching { finish(uploadId, now, wanted) }.onFailure { log("finishing an upload failed (${it.javaClass.simpleName})") }
+            scope.isActive -> requeue(uploadId, wanted)
+            else -> index.putUpload(now.going(wanted))
+        }
     }
 
     /**
