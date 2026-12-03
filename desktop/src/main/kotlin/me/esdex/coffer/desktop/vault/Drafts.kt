@@ -200,24 +200,34 @@ class Drafts(
         changed()
     }
 
-    /** [draft] to the folder [folderId] under [name], in the place of [replaces] if that is given. */
-    suspend fun move(draft: DriveTree.Draft, folderId: Id?, name: String, replaces: Id?) {
-        lock.withLock {
-            val upload = index.uploads().find { it.uploadId == draft.uploadId } ?: return@withLock
-            val request = keys.local.openUpload(upload.uploadId, upload.sealedRequest) ?: return@withLock
+    /**
+     * [draft] to the folder [folderId] under [name], in the place of [taking] if that is given; the file it was to
+     * replace before, if it leaves one for another, is returned, for the caller to let go.
+     */
+    suspend fun move(draft: DriveTree.Draft, folderId: Id?, name: String, taking: Id?): Id? {
+        val left = lock.withLock {
+            val upload = index.uploads().find { it.uploadId == draft.uploadId } ?: return@withLock null
+            val request = keys.local.openUpload(upload.uploadId, upload.sealedRequest) ?: return@withLock null
             val moved = request.copy(name = name, mime = mimeOf(name), folderId = folderId)
-            val wanted = Wanted(moved, replaces ?: upload.replaces, keys.local.sealUpload(upload.uploadId, moved))
+            val wanted = Wanted(moved, taking ?: upload.replaces, keys.local.sealUpload(upload.uploadId, moved))
             state(upload.uploadId).wanted = wanted
             index.putUpload(upload.going(wanted))
+            upload.replaces?.takeIf { taking != null && it != taking }
         }
         changed()
+        return left
     }
 
-    /** Gone: its upload taken back, what was sent of it deleted, its copy too. */
-    suspend fun delete(draft: DriveTree.Draft) {
+    /** The file [draft] is to take the place of, if any. */
+    suspend fun replaces(draft: DriveTree.Draft): Id? = index.uploads().find { it.uploadId == draft.uploadId }?.replaces
+
+    /** Gone: its upload taken back, what was sent of it deleted, its copy too. The file it was to replace, if any. */
+    suspend fun delete(draft: DriveTree.Draft): Id? {
         states.remove(draft.uploadId)?.let { it.quiet?.cancel(); it.upload?.cancel(); it.upload?.join() }
-        index.uploads().find { it.uploadId == draft.uploadId }?.let { discard(it) }
+        val upload = index.uploads().find { it.uploadId == draft.uploadId }
+        upload?.let { discard(it) }
         changed()
+        return upload?.replaces
     }
 
     private suspend fun discard(upload: PendingUpload) {

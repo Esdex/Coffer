@@ -109,10 +109,19 @@ class VaultWriter(
 
     override suspend fun move(entry: DriveTree.Entry, from: DriveTree.Folder, shownName: String, to: DriveTree.Folder, name: String, replacing: DriveTree.Entry?) {
         // A draft saved over a file takes its place once it is whole, as the phone replaces one; the old file
-        // stays until then. Anything else in the way goes now.
+        // stays until then. Saved over a draft, it takes over the file that one was to replace: a second save
+        // before the first went up brought the old file back under the name (audit 4, IND1-1). What it was to
+        // replace itself, it leaves for good: deleted once nothing that replaces a file is left to go up.
+        // Anything else in the way goes now.
         if (entry is DriveTree.Draft) {
-            if (replacing is DriveTree.Draft) delete(replacing)
-            drafts.move(entry, to.folderId, name, replaces = (replacing as? DriveTree.File)?.fileId)
+            val taking = when (replacing) {
+                is DriveTree.File -> replacing.fileId
+                is DriveTree.Draft -> drafts.replaces(replacing)
+                else -> null
+            }
+            val left = drafts.move(entry, to.folderId, name, taking)
+            if (replacing is DriveTree.Draft) drafts.delete(replacing)
+            left?.let { hold(it) }
             return
         }
         replacing?.let { delete(it) }
@@ -134,14 +143,18 @@ class VaultWriter(
         }
     }
 
-    /** Gone from the drive at once; queued with whatever else is deleted in the next moment. */
+    /**
+     * Gone from the drive at once; queued with whatever else is deleted in the next moment. A draft goes with the
+     * file it was to replace: that file is what the user sees under the name, and deleting it brought the old
+     * version back (audit 4, IND1-2).
+     */
     override suspend fun delete(entry: DriveTree.Entry) {
-        if (entry is DriveTree.Draft) return drafts.delete(entry)
+        val replaced = if (entry is DriveTree.Draft) drafts.delete(entry)?.takeIf { index.file(it) != null } ?: return else null
         editLock.withLock {
             when (entry) {
                 is DriveTree.File -> deletingFiles += entry.fileId
                 is DriveTree.Folder -> deletingFolders += checkNotNull(entry.folderId) { "the root is not deleted" }
-                is DriveTree.Draft -> Unit
+                is DriveTree.Draft -> deletingFiles += checkNotNull(replaced)
             }
             deleteFlush?.cancel()
             deleteFlush = scope.launch {
@@ -179,6 +192,14 @@ class VaultWriter(
             }
             drafts.sealHeld(OpQueue(noting))
         }
+    }
+
+    /** [fileId] deleted once no draft that replaces a file is left to go up, as a replaced file is; hidden till then. */
+    private suspend fun hold(fileId: Id) {
+        editLock.withLock {
+            if (index.file(fileId) != null) OpQueue(index).hold(fileId, index.parts(fileId).values.toList())
+        }
+        rebuild()
     }
 
     /** Queues the deletes gathered so far, as one batch; the vault locking does it before the keys go. */

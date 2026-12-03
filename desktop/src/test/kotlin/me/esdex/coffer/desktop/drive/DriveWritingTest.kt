@@ -104,6 +104,8 @@ class DriveWritingTest {
      * changed while it went up is queued. Then the indexer reads back all that went.
      */
     private suspend fun settled() = withTimeout(30_000) {
+        // Deletes wait a moment in memory to go together; queued now, as a lock does.
+        writer.flush()
         while (true) {
             indexer.catchUp()
             if (idle()) {
@@ -296,6 +298,92 @@ class DriveWritingTest {
         settled()
         assertEquals(setOf("doc.txt"), names().keys)
         assertEquals("new", String(fromAnotherDevice("doc.txt")))
+    }
+
+    /** The names on the drive's top, without reading anything: held uploads hold downloads too. */
+    private fun listed() = Files.list(at).use { s -> s.map { it.fileName.toString() }.toList().toSet() }
+
+    /** As editors save: a temporary file, then renamed over the real one. */
+    private fun saveByRename(name: String, text: String) {
+        Files.write(at.resolve(".$name.tmp"), text.toByteArray())
+        Files.move(at.resolve(".$name.tmp"), at.resolve(name), StandardCopyOption.ATOMIC_MOVE)
+    }
+
+    @Test
+    fun aSecondSaveBeforeTheFirstWentUpStillReplacesTheFile() = runBlocking {
+        Files.write(at.resolve("doc.txt"), "original".toByteArray())
+        settled()
+        val (_, release) = holdUploads()
+        saveByRename("doc.txt", "save 1")
+        saveByRename("doc.txt", "save 2")
+        assertEquals(setOf("doc.txt"), listed())
+        release.complete(Unit)
+        assertEquals("save 2", String(Files.readAllBytes(at.resolve("doc.txt"))))
+        settled()
+        assertEquals(setOf("doc.txt"), names().keys)
+        assertEquals("save 2", String(fromAnotherDevice("doc.txt")))
+    }
+
+    @Test
+    fun aFileEditedAndDeletedBeforeItWentUpIsGone() = runBlocking {
+        Files.write(at.resolve("doc.txt"), "original".toByteArray())
+        settled()
+        val (_, release) = holdUploads()
+        Files.write(at.resolve("doc.txt"), "edited".toByteArray())
+        Files.delete(at.resolve("doc.txt"))
+        assertEquals(emptySet<String>(), listed())
+        release.complete(Unit)
+        settled()
+        assertEquals(emptyMap<String, Id>(), names())
+    }
+
+    @Test
+    fun aSaveAsVimDoesItKeepsOnlyTheNewText() = runBlocking {
+        Files.write(at.resolve("doc.txt"), "original".toByteArray())
+        settled()
+        val (_, release) = holdUploads()
+        Files.write(at.resolve("doc.txt"), "edited".toByteArray())
+        // The old one kept aside as a backup, the new one written, the backup deleted.
+        Files.move(at.resolve("doc.txt"), at.resolve("doc.txt~"))
+        Files.write(at.resolve("doc.txt"), "edited again".toByteArray())
+        Files.delete(at.resolve("doc.txt~"))
+        assertEquals(setOf("doc.txt"), listed())
+        release.complete(Unit)
+        settled()
+        assertEquals(setOf("doc.txt"), names().keys)
+        assertEquals("edited again", String(fromAnotherDevice("doc.txt")))
+    }
+
+    @Test
+    fun anEditedFileMovedOverAnotherReplacesItAndLeavesItsOldPlace() = runBlocking {
+        Files.write(at.resolve("doc.txt"), "original".toByteArray())
+        Files.write(at.resolve("other.txt"), "other".toByteArray())
+        settled()
+        val (_, release) = holdUploads()
+        Files.write(at.resolve("doc.txt"), "edited".toByteArray())
+        // rename(2) over it, as mv does: the JDK's REPLACE_EXISTING deletes the target first.
+        Files.move(at.resolve("doc.txt"), at.resolve("other.txt"), StandardCopyOption.ATOMIC_MOVE)
+        assertEquals(setOf("other.txt"), listed())
+        release.complete(Unit)
+        settled()
+        assertEquals(setOf("other.txt"), names().keys)
+        assertEquals("edited", String(fromAnotherDevice("other.txt")))
+    }
+
+    @Test
+    fun aFileMovedOverAnEditedOneTakesItsPlaceAlone() = runBlocking {
+        Files.write(at.resolve("doc.txt"), "original".toByteArray())
+        Files.write(at.resolve("other.txt"), "other".toByteArray())
+        settled()
+        val (_, release) = holdUploads()
+        Files.write(at.resolve("doc.txt"), "edited".toByteArray())
+        // rename(2) over it, as mv does: the JDK's REPLACE_EXISTING deletes the target first.
+        Files.move(at.resolve("other.txt"), at.resolve("doc.txt"), StandardCopyOption.ATOMIC_MOVE)
+        assertEquals(setOf("doc.txt"), listed())
+        release.complete(Unit)
+        settled()
+        assertEquals(setOf("doc.txt"), names().keys)
+        assertEquals("other", String(fromAnotherDevice("doc.txt")))
     }
 
     @Test
