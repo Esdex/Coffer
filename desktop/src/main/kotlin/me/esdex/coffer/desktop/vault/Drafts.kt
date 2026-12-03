@@ -6,6 +6,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,6 +18,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.esdex.coffer.core.crypto.Id
 import me.esdex.coffer.core.crypto.format.LocalUpload
+import me.esdex.coffer.core.index.IndexedFile
 import me.esdex.coffer.core.index.PendingUpload
 import me.esdex.coffer.core.index.VaultIndex
 import me.esdex.coffer.core.storage.FloodWaitException
@@ -34,9 +36,12 @@ import me.esdex.coffer.core.sync.transferKeys
 import me.esdex.coffer.desktop.drive.DriveTree
 import me.esdex.coffer.desktop.drive.OpenFile
 import java.io.File
+import java.io.IOException
 import java.net.URLConnection
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -96,6 +101,8 @@ class Drafts(
     /** Uploads queued before, here or in an earlier session, go up again; one whose copy is gone is taken back. */
     suspend fun start() {
         dir.mkdirs()
+        // Copies of the vault's files that a crash cut short: in no queue, and plain.
+        dir.listFiles { file -> file.name.endsWith(FILLING) }?.forEach { it.delete() }
         for (upload in index.uploads()) {
             if (file(upload.uploadId).exists()) ready.trySend(upload.uploadId) else discard(upload)
         }
@@ -109,44 +116,61 @@ class Drafts(
         DriveTree.DraftInfo(upload.uploadId, request.folderId, request.name, copy.length(), copy.lastModified(), upload.replaces)
     }
 
-    /** A new, empty draft named [name] in the folder [folderId], open for writing. */
-    suspend fun create(folderId: Id?, name: String, replaces: Id? = null): OpenFile = lock.withLock {
-        val uploadId = Id.random(keys.sodium).toByteArray().joinToString("") { "%02x".format(it) }
+    /** A new, empty draft named [name] in the folder [folderId], open for writing; or one holding [content], moved in. */
+    suspend fun create(folderId: Id?, name: String, replaces: Id? = null, content: File? = null): OpenFile = lock.withLock {
+        val uploadId = newId()
         dir.mkdirs()
-        check(file(uploadId).createNewFile()) { "a draft's copy exists already" }
+        if (content == null) check(file(uploadId).createNewFile()) { "a draft's copy exists already" }
         val request = LocalUpload(file(uploadId).toURI().toString(), name, mimeOf(name), folderId)
         putWaiting(uploadId, Wanted(request, replaces, keys.local.sealUpload(uploadId, request)))
+        // After the queue knows it: cut in between, an upload with no copy is taken back, where a copy in no queue would stay.
+        if (content != null) Files.move(content.toPath(), file(uploadId).toPath(), StandardCopyOption.ATOMIC_MOVE)
         handle(uploadId, write = true, truncate = false)
     }.also { changed() }
 
     /**
      * The vault's file [fileId] open for writing, as a draft that takes its place under the same name and
-     * folder: its content is copied out first, unless [truncate] would empty it anyway.
+     * folder: its content is copied out first, unless [truncate] would empty it anyway. Only a whole copy becomes a
+     * draft: one cut short by a broken connection went up and took the file's place (audit 4, D4-2).
      */
     suspend fun edit(fileId: Id, truncate: Boolean): OpenFile {
         val indexed = checkNotNull(index.file(fileId)) { "the file is gone" }
         val meta = checkNotNull(keys.local.openFileMeta(fileId, indexed.sealedMeta)) { "the file does not open" }
-        val draft = create(meta.folderId, meta.name, replaces = fileId)
-        if (!truncate) {
-            val transfer = checkNotNull(keys.transferKeys(fileId, indexed.sealedMeta)) { "the file's key does not open" }
-            try {
-                keys.reader(storage(), indexed, transfer).use { reader ->
-                    val buffer = ByteArray(COPY_BUFFER)
+        if (truncate) return create(meta.folderId, meta.name, replaces = fileId)
+        dir.mkdirs()
+        val copy = File(dir, newId() + FILLING)
+        try {
+            copyOut(indexed, copy)
+            return create(meta.folderId, meta.name, replaces = fileId, content = copy)
+        } finally {
+            copy.delete()
+        }
+    }
+
+    /** All of [file] into [to]; a lock cuts it off, as it does a read. */
+    private suspend fun copyOut(file: IndexedFile, to: File) {
+        val transfer = checkNotNull(keys.transferKeys(file.fileId, file.sealedMeta)) { "the file's key does not open" }
+        val buffer = ByteArray(COPY_BUFFER)
+        try {
+            keys.reader(storage(), file, transfer).use { reader ->
+                to.outputStream().use { out ->
                     var at = 0L
-                    while (true) {
+                    while (at < file.plainSize) {
+                        scope.ensureActive()
                         val n = reader.read(at, buffer, 0, buffer.size)
-                        if (n <= 0) break
-                        draft.write!!(at, buffer, n)
+                        if (n <= 0) throw IOException("the file ended at $at of ${file.plainSize} bytes")
+                        out.write(buffer, 0, n)
                         at += n
                     }
-                    buffer.fill(0)
                 }
-            } finally {
-                transfer.close()
             }
+        } finally {
+            buffer.fill(0)
+            transfer.close()
         }
-        return draft
     }
+
+    private fun newId() = Id.random(keys.sodium).toByteArray().joinToString("") { "%02x".format(it) }
 
     /** [draft] open; for writing too if [write], emptied first if [truncate]. */
     suspend fun open(draft: DriveTree.Draft, write: Boolean, truncate: Boolean): OpenFile {
@@ -339,6 +363,9 @@ class Drafts(
         const val MAX_RETRY_MS = 5 * 60_000L
         const val COPY_BUFFER = 1 shl 20
         const val TEMP = "parts"
+
+        /** Ends the name of a copy of a vault's file while it is being made. */
+        const val FILLING = ".filling"
     }
 }
 

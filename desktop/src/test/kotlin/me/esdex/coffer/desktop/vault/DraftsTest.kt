@@ -6,6 +6,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
@@ -21,7 +22,11 @@ import me.esdex.coffer.core.index.FileStatus
 import me.esdex.coffer.core.index.InMemoryVaultIndex
 import me.esdex.coffer.core.index.VaultIndex
 import me.esdex.coffer.core.storage.FakeCloud
+import me.esdex.coffer.core.storage.MessageId
+import me.esdex.coffer.core.storage.Progress
 import me.esdex.coffer.core.storage.StorageBackend
+import me.esdex.coffer.core.storage.StorageException
+import me.esdex.coffer.core.storage.StoredMessage
 import me.esdex.coffer.core.sync.DownloadRunner
 import me.esdex.coffer.core.sync.Indexer
 import me.esdex.coffer.core.sync.VaultKeys
@@ -30,9 +35,11 @@ import me.esdex.coffer.desktop.drive.DriveTree
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.nio.file.Files
 import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
@@ -132,8 +139,8 @@ class DraftsTest {
         override suspend fun sendBlob(
             file: File,
             caption: String,
-            onProgress: (me.esdex.coffer.core.storage.Progress) -> Unit,
-        ): me.esdex.coffer.core.storage.StoredMessage {
+            onProgress: (Progress) -> Unit,
+        ): StoredMessage {
             started.complete(Unit)
             awaitCancellation()
         }
@@ -193,5 +200,70 @@ class DraftsTest {
             assertEquals(emptyList<String>(), removed.toList())
             assertEquals("waits from its start", null, index.uploads().single().fileId)
         }
+    }
+
+    /** The vault holding [bytes] as doc.bin, whole, and the session that sent it. */
+    private suspend fun withDoc(bytes: ByteArray): Session = unlock().also {
+        it.write("doc.bin", bytes)
+        settled(it)
+    }
+
+    @Test
+    fun aFileOpenedForWritingOverABrokenConnectionStaysAsItWas() = runBlocking {
+        val bytes = Random(2).nextBytes(5 * 1024 * 1024)
+        withDoc(bytes).lock()
+        var reads = 0
+        val broken = object : StorageBackend by storage {
+            override suspend fun openBlob(id: MessageId, offset: Long, length: Long, onProgress: (Progress) -> Unit): InputStream {
+                if (++reads > 1) throw StorageException("the connection broke")
+                return storage.openBlob(id, offset, length, onProgress)
+            }
+        }
+        val session = unlock(broken)
+        val doc = session.file("/doc.bin")
+        assertTrue("it opened", runCatching { session.writer.editFile(doc, truncate = false) }.isFailure)
+        assertTrue("part of it was read", reads > 1)
+        assertEquals("no copy left", emptyList<File>(), copies())
+        assertEquals("nothing queued", 0, index.uploads().size)
+        session.lock()
+        val again = unlock()
+        settled(again)
+        assertArrayEquals(bytes, elsewhere(again)["doc.bin"])
+    }
+
+    @Test
+    fun aLockCutsOffTheCopyOfAFileOpenedForWriting() = runBlocking {
+        val bytes = Random(3).nextBytes(5 * 1024 * 1024)
+        withDoc(bytes).lock()
+        val reading = CompletableDeferred<Unit>()
+        val locked = CompletableDeferred<Unit>()
+        var reads = 0
+        val slow = object : StorageBackend by storage {
+            override suspend fun openBlob(id: MessageId, offset: Long, length: Long, onProgress: (Progress) -> Unit): InputStream {
+                reads++
+                reading.complete(Unit)
+                locked.await()
+                return storage.openBlob(id, offset, length, onProgress)
+            }
+        }
+        val session = unlock(slow)
+        val doc = session.file("/doc.bin")
+        // On a thread of its own, as FUSE's: the session's cancelling does not reach it.
+        val opening = async(Dispatchers.IO) { runCatching { session.writer.editFile(doc, truncate = false) } }
+        reading.await()
+        session.lock()
+        locked.complete(Unit)
+        assertTrue("it opened", opening.await().isFailure)
+        assertEquals("read on after the lock", 1, reads)
+        assertEquals("no copy left", emptyList<File>(), copies())
+    }
+
+    @Test
+    fun aCopyLeftHalfMadeByACrashIsDeletedAtTheNextUnlock() = runBlocking {
+        val left = File(dir, "0123.filling").apply { writeText("plain") }
+        val session = unlock()
+        assertTrue("still there", !left.exists())
+        settled(session)
+        assertEquals(emptySet<String>(), elsewhere(session).keys)
     }
 }
