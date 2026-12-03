@@ -251,6 +251,9 @@ class Drafts(
         val state = state(uploadId)
         val writer = Any()
         var failed = false
+        // Emptied, and nothing written since: a shell's `cmd > file` closes a copy of its descriptor right then, long
+        // before the first byte, and that is no sign of being done (audit 4, IND1-3).
+        var emptied = truncate || writing
         fun begin() = synchronized(state.writing) { if (state.writing.add(writer)) mark(uploadId).createNewFile() }
 
         /** A change of the draft: one that fails leaves it marked, whatever the app does next. */
@@ -273,11 +276,11 @@ class Drafts(
             read = { position, buffer, offset, length ->
                 channel.read(ByteBuffer.wrap(buffer, offset, length), position)
             },
-            write = if (write) { position, buffer, length -> change { channel.write(ByteBuffer.wrap(buffer, 0, length), position) } } else null,
-            truncate = if (write) { size -> change { channel.truncateOrExtend(size) } } else null,
+            write = if (write) { position, buffer, length -> change { channel.write(ByteBuffer.wrap(buffer, 0, length), position).also { emptied = false } } } else null,
+            truncate = if (write) { size -> change { channel.truncateOrExtend(size).also { emptied = size == 0L } } } else null,
             sync = if (write) { -> channel.force(false) } else null,
-            onFinished = {
-                synchronized(state.writing) {
+            onFinished = { released ->
+                if (released || !emptied) synchronized(state.writing) {
                     if (!failed && state.writing.remove(writer) && state.writing.isEmpty()) mark(uploadId).delete()
                 }
             },

@@ -387,6 +387,33 @@ class DriveWritingTest {
     }
 
     @Test
+    fun aShellRedirectionCutBeforeItsFirstByteLeavesTheFile() = runBlocking {
+        Files.write(at.resolve("doc.txt"), "the old text".toByteArray())
+        settled()
+        // `cmd > doc.txt`: the shell empties it and closes a copy of the descriptor before cmd writes anything.
+        val shell = ProcessBuilder("sh", "-c", "exec 3>\"$0\"; exec 4>&3; exec 3>&-; echo ready; sleep 20", at.resolve("doc.txt").toString()).start()
+        try {
+            assertEquals("ready", shell.inputStream.bufferedReader().readLine())
+            mounted.close()
+        } finally {
+            shell.descendants().forEach { it.destroyForcibly() }
+            shell.destroyForcibly()
+        }
+        settled()
+        assertEquals("the old text", String(fromAnotherDevice("doc.txt")))
+    }
+
+    @Test
+    fun aFileEmptiedOnPurposeIsEmptyInTheVault() = runBlocking {
+        Files.write(at.resolve("doc.txt"), "the old text".toByteArray())
+        settled()
+        Files.write(at.resolve("doc.txt"), ByteArray(0))
+        settled()
+        assertEquals(setOf("doc.txt"), names().keys)
+        assertEquals("", String(fromAnotherDevice("doc.txt")))
+    }
+
+    @Test
     fun aFileMadeInAFolderGoesThere() = runBlocking {
         Files.createDirectory(at.resolve("Docs"))
         Files.write(at.resolve("Docs/inside.txt"), "in".toByteArray())

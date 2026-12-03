@@ -33,13 +33,14 @@ class OpenFile(
     val write: ((position: Long, buffer: ByteArray, length: Int) -> Int)? = null,
     val truncate: ((size: Long) -> Unit)? = null,
     val sync: (() -> Unit)? = null,
-    private val onFinished: () -> Unit = {},
+    private val onFinished: (released: Boolean) -> Unit = {},
     private val onClose: () -> Unit,
 ) : AutoCloseable {
-    fun finished() = onFinished()
+    /** A close(2) by the app: of its last descriptor, or of one of several. */
+    fun finished() = onFinished(false)
 
     override fun close() = try {
-        onFinished()
+        onFinished(true)
     } finally {
         onClose()
     }
