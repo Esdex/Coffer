@@ -24,17 +24,27 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * A file open on the drive: [read] as [VaultFileReader.read] does, up to the length asked from a position,
- * -1 past the end. A draft open for writing has [write], [truncate] and [sync] too. [close] wipes a vault
- * file's key and the plain text held, or lets a draft go up once it is quiet.
+ * -1 past the end. A draft open for writing has [write], [truncate] and [sync] too, and [finished] says the app
+ * has written all it meant to. [close] wipes a vault file's key and the plain text held, or lets a draft go up once
+ * it is quiet; [cut] closes it under an app still at work.
  */
 class OpenFile(
     val read: suspend (position: Long, buffer: ByteArray, offset: Int, length: Int) -> Int,
     val write: ((position: Long, buffer: ByteArray, length: Int) -> Int)? = null,
     val truncate: ((size: Long) -> Unit)? = null,
     val sync: (() -> Unit)? = null,
+    private val onFinished: () -> Unit = {},
     private val onClose: () -> Unit,
 ) : AutoCloseable {
-    override fun close() = onClose()
+    fun finished() = onFinished()
+
+    override fun close() = try {
+        onFinished()
+    } finally {
+        onClose()
+    }
+
+    fun cut() = onClose()
 }
 
 /**
@@ -188,7 +198,8 @@ class VaultDrive private constructor(
         }
     }
 
-    override fun flush(path: String, fi: FileInfo): Int = sync(fi)
+    // The app's close(2), which waits for this; its release comes later, and a lock may come before it.
+    override fun flush(path: String, fi: FileInfo): Int = sync(fi).also { if (it == 0) handles[fi.fh]?.finished() }
 
     override fun fsync(path: String, datasync: Int, fi: FileInfo): Int = sync(fi)
 
@@ -329,7 +340,7 @@ class VaultDrive private constructor(
     /** Lets go of every file still open: the vault is locking, and their keys go with it. */
     private fun closeAll() {
         // Straight over the map: a file released on FUSE's thread meanwhile made toList() throw.
-        for (handle in handles.keys) handles.remove(handle)?.close()
+        for (handle in handles.keys) handles.remove(handle)?.cut()
     }
 
     /** The drive, mounted at [at] until [close], which also closes what is still open on it. */

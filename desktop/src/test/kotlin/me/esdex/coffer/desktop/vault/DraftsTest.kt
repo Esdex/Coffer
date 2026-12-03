@@ -20,6 +20,7 @@ import me.esdex.coffer.core.crypto.SecretKey
 import me.esdex.coffer.core.crypto.sodium.LazySodiumAdapter
 import me.esdex.coffer.core.index.FileStatus
 import me.esdex.coffer.core.index.InMemoryVaultIndex
+import me.esdex.coffer.core.index.PendingUpload
 import me.esdex.coffer.core.index.VaultIndex
 import me.esdex.coffer.core.storage.FakeCloud
 import me.esdex.coffer.core.storage.MessageId
@@ -55,11 +56,19 @@ class DraftsTest {
     private val cloud = FakeCloud()
     private val storage = cloud.device()
     private val removed = CopyOnWriteArrayList<String>()
+
+    /** For each draft queued to replace a file: whether its mark was there by then. */
+    private val marked = CopyOnWriteArrayList<Boolean>()
     private val inMemory = InMemoryVaultIndex()
     private val index = object : VaultIndex by inMemory {
         override suspend fun removeUpload(uploadId: String) {
             removed += uploadId
             inMemory.removeUpload(uploadId)
+        }
+
+        override suspend fun putUpload(upload: PendingUpload) {
+            if (upload.replaces != null && upload.fileId == null) marked += File(dir, upload.uploadId + ".writing").exists()
+            inMemory.putUpload(upload)
         }
     }
     private val dir = Files.createTempDirectory("drafts").toFile()
@@ -265,5 +274,62 @@ class DraftsTest {
         assertTrue("still there", !left.exists())
         settled(session)
         assertEquals(emptySet<String>(), elsewhere(session).keys)
+    }
+
+    @Test
+    fun aSaveCutShortByALockLeavesTheOldFileAndGoesUpBesideIt() = runBlocking {
+        val old = Random(4).nextBytes(300_000)
+        val session = withDoc(old)
+        val file = session.writer.editFile(session.file("/doc.bin"), truncate = true)
+        file.write!!(0, byteArrayOf(1, 2, 3), 3)
+        session.lock()
+        file.cut()
+        val again = unlock()
+        settled(again)
+        val there = elsewhere(again)
+        assertEquals(setOf("doc.bin", "doc (unfinished).bin"), there.keys)
+        assertArrayEquals(old, there["doc.bin"])
+        assertArrayEquals(byteArrayOf(1, 2, 3), there["doc (unfinished).bin"])
+    }
+
+    @Test
+    fun aFileEmptiedToBeWrittenAndCutBeforeThatStays() = runBlocking {
+        val session = withDoc(byteArrayOf(9, 9))
+        val file = session.writer.editFile(session.file("/doc.bin"), truncate = true)
+        assertEquals("marked before it was queued", listOf(true), marked.toList())
+        // Killed: nothing is closed.
+        session.lock()
+        val again = unlock()
+        settled(again)
+        assertArrayEquals(byteArrayOf(9, 9), elsewhere(again)["doc.bin"])
+        file.cut()
+    }
+
+    @Test
+    fun aWriteThatFailedDoesNotTakeTheFilesPlaceThoughTheAppClosedIt() = runBlocking {
+        val session = withDoc(byteArrayOf(9, 9))
+        val file = session.writer.editFile(session.file("/doc.bin"), truncate = true)
+        file.write!!(0, byteArrayOf(1), 1)
+        // Refused by the channel, as a full disk refuses.
+        assertTrue("it was written", runCatching { file.write(-1, byteArrayOf(1), 1) }.isFailure)
+        file.close()
+        settled(session)
+        assertArrayEquals(byteArrayOf(9, 9), elsewhere(session)["doc.bin"])
+    }
+
+    @Test
+    fun aSaveTheAppFinishedReplacesTheFileThoughTheLockCameFirst() = runBlocking {
+        val session = withDoc(byteArrayOf(9, 9))
+        val file = session.writer.editFile(session.file("/doc.bin"), truncate = true)
+        file.write!!(0, byteArrayOf(1, 2, 3), 3)
+        // close(2) returned, its release had not come yet.
+        file.finished()
+        session.lock()
+        file.cut()
+        val again = unlock()
+        settled(again)
+        val there = elsewhere(again)
+        assertEquals(setOf("doc.bin"), there.keys)
+        assertArrayEquals(byteArrayOf(1, 2, 3), there["doc.bin"])
     }
 }

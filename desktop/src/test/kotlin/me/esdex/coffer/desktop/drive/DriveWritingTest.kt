@@ -266,6 +266,39 @@ class DriveWritingTest {
     }
 
     @Test
+    fun aSaveTheDriveGoesUnderLeavesTheOldFile() = runBlocking {
+        Files.write(at.resolve("doc.txt"), "the old text".toByteArray())
+        settled()
+        val out = Files.newOutputStream(at.resolve("doc.txt"))
+        out.write("the n".toByteArray())
+        // A quit: the drive goes while the app has the file open.
+        mounted.close()
+        runCatching { out.close() }
+        settled()
+        assertEquals(setOf("doc.txt", "doc (unfinished).txt"), names().keys)
+        assertEquals("the old text", String(fromAnotherDevice("doc.txt")))
+        assertEquals("the n", String(fromAnotherDevice("doc (unfinished).txt")))
+    }
+
+    @Test
+    fun aSaveClosedByTheAppReplacesTheFileThoughTheDriveGoesBeforeItsRelease() = runBlocking {
+        Files.write(at.resolve("doc.txt"), "the old text".toByteArray())
+        settled()
+        // A child holds the file open past the writer's close: flushed, but not released when the drive goes.
+        val writer = ProcessBuilder("sh", "-c", "exec 3>\"$0\"; printf new >&3; sleep 20 & exec 3>&-; echo closed; wait", at.resolve("doc.txt").toString()).start()
+        try {
+            assertEquals("closed", writer.inputStream.bufferedReader().readLine())
+            mounted.close()
+        } finally {
+            writer.descendants().forEach { it.destroyForcibly() }
+            writer.destroyForcibly()
+        }
+        settled()
+        assertEquals(setOf("doc.txt"), names().keys)
+        assertEquals("new", String(fromAnotherDevice("doc.txt")))
+    }
+
+    @Test
     fun aFileMadeInAFolderGoesThere() = runBlocking {
         Files.createDirectory(at.resolve("Docs"))
         Files.write(at.resolve("Docs/inside.txt"), "in".toByteArray())

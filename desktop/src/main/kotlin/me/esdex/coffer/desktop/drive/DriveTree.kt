@@ -110,6 +110,9 @@ class DriveTree private constructor(private val entries: Map<String, Entry>) {
         /** [name] with " ([n])" before its extension. */
         internal fun numbered(name: String, n: Int): String = fit(name, " ($n)")
 
+        /** [name] with " (unfinished)" before its extension: a draft whose writing was cut short. */
+        internal fun unfinished(name: String): String = fit(name, " (unfinished)")
+
         private fun fit(name: String, suffix: String): String {
             val dot = name.lastIndexOf('.')
             val extension = if (dot > 0 && FileNames.utf8Size(name.substring(dot)) <= MAX_EXTENSION_BYTES) name.substring(dot) else ""

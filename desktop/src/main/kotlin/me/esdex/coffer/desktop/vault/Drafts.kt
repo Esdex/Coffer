@@ -54,6 +54,9 @@ import java.util.concurrent.atomic.AtomicInteger
  * over the old file) uploads as a replacement: the old file goes once the new one is whole.
  *
  * One upload at a time; a draft opened for writing again while it goes up is taken back and goes up later.
+ *
+ * A draft is marked while an app writes to it, until that app closes it. One still marked when it would go up was cut
+ * short, by a lock, a quit or a crash, and takes no file's place: it goes up beside it (audit 4, D4-3).
  */
 class Drafts(
     private val scope: CoroutineScope,
@@ -80,6 +83,9 @@ class Drafts(
         @Volatile var quiet: Job? = null
         @Volatile var upload: Job? = null
         @Volatile var wanted: Wanted? = null
+
+        /** The handles that wrote and are not done. */
+        val writing = HashSet<Any>()
     }
 
     /** An upload going on: what it is called, how far it got, and whether bytes are on the wire yet. */
@@ -98,11 +104,15 @@ class Drafts(
 
     fun file(uploadId: String) = File(dir, uploadId)
 
+    /** There while an app writes to the draft, and after it was cut short. */
+    private fun mark(uploadId: String) = File(dir, uploadId + WRITING)
+
     /** Uploads queued before, here or in an earlier session, go up again; one whose copy is gone is taken back. */
     suspend fun start() {
         dir.mkdirs()
         // Copies of the vault's files that a crash cut short: in no queue, and plain.
         dir.listFiles { file -> file.name.endsWith(FILLING) }?.forEach { it.delete() }
+        dir.listFiles { file -> file.name.endsWith(WRITING) && !file(file.name.removeSuffix(WRITING)).exists() }?.forEach { it.delete() }
         for (upload in index.uploads()) {
             if (file(upload.uploadId).exists()) ready.trySend(upload.uploadId) else discard(upload)
         }
@@ -120,12 +130,16 @@ class Drafts(
     suspend fun create(folderId: Id?, name: String, replaces: Id? = null, content: File? = null): OpenFile = lock.withLock {
         val uploadId = newId()
         dir.mkdirs()
-        if (content == null) check(file(uploadId).createNewFile()) { "a draft's copy exists already" }
+        if (content == null) {
+            check(file(uploadId).createNewFile()) { "a draft's copy exists already" }
+            // Empty, in a file's place: not to take it before anything is written.
+            if (replaces != null) mark(uploadId).createNewFile()
+        }
         val request = LocalUpload(file(uploadId).toURI().toString(), name, mimeOf(name), folderId)
         putWaiting(uploadId, Wanted(request, replaces, keys.local.sealUpload(uploadId, request)))
         // After the queue knows it: cut in between, an upload with no copy is taken back, where a copy in no queue would stay.
         if (content != null) Files.move(content.toPath(), file(uploadId).toPath(), StandardCopyOption.ATOMIC_MOVE)
-        handle(uploadId, write = true, truncate = false)
+        handle(uploadId, write = true, truncate = false, writing = content == null && replaces != null)
     }.also { changed() }
 
     /**
@@ -212,6 +226,7 @@ class Drafts(
                 .onFailure { log("taking back an upload failed (${it.javaClass.simpleName})") }
             index.removeUpload(upload.uploadId)
             file(upload.uploadId).delete()
+            mark(upload.uploadId).delete()
         }
     }
 
@@ -222,21 +237,42 @@ class Drafts(
     /** The same upload, as far as it got, to go where [wanted] says. */
     private fun PendingUpload.going(wanted: Wanted) = PendingUpload(uploadId, wanted.sealed, fileId, captions, abandonOp, wanted.replaces)
 
-    private fun handle(uploadId: String, write: Boolean, truncate: Boolean): OpenFile {
+    private fun handle(uploadId: String, write: Boolean, truncate: Boolean, writing: Boolean = false): OpenFile {
         val state = state(uploadId)
+        val writer = Any()
+        var failed = false
+        fun begin() = synchronized(state.writing) { if (state.writing.add(writer)) mark(uploadId).createNewFile() }
+
+        /** A change of the draft: one that fails leaves it marked, whatever the app does next. */
+        fun <T> change(block: () -> T): T {
+            begin()
+            return try {
+                block()
+            } catch (e: Exception) {
+                failed = true
+                throw e
+            }
+        }
         state.open.incrementAndGet()
         state.quiet?.cancel()
         val options = if (write) setOf(StandardOpenOption.READ, StandardOpenOption.WRITE) else setOf(StandardOpenOption.READ)
         val channel = FileChannel.open(file(uploadId).toPath(), options)
-        if (truncate) channel.truncate(0)
+        if (writing) begin()
+        if (truncate) change { channel.truncate(0) }
         return OpenFile(
             read = { position, buffer, offset, length ->
                 channel.read(ByteBuffer.wrap(buffer, offset, length), position)
             },
-            write = if (write) { position, buffer, length -> channel.write(ByteBuffer.wrap(buffer, 0, length), position) } else null,
-            truncate = if (write) { size -> channel.truncateOrExtend(size) } else null,
+            write = if (write) { position, buffer, length -> change { channel.write(ByteBuffer.wrap(buffer, 0, length), position) } } else null,
+            truncate = if (write) { size -> change { channel.truncateOrExtend(size) } } else null,
             sync = if (write) { -> channel.force(false) } else null,
+            onFinished = {
+                synchronized(state.writing) {
+                    if (!failed && state.writing.remove(writer) && state.writing.isEmpty()) mark(uploadId).delete()
+                }
+            },
             onClose = {
+                synchronized(state.writing) { state.writing.remove(writer) }
                 channel.close()
                 if (state.open.decrementAndGet() == 0) idle(uploadId)
             },
@@ -284,6 +320,10 @@ class Drafts(
             val request = keys.local.openUpload(uploadId, queued.sealedRequest) ?: return discard(queued)
             val copy = file(uploadId)
             if (!copy.exists()) return discard(queued)
+            if (mark(uploadId).exists() && state(uploadId).open.get() == 0) {
+                setAside(queued, request)
+                continue
+            }
             val source = object : UploadSource {
                 override fun open() = copy.inputStream()
             }
@@ -305,6 +345,7 @@ class Drafts(
                     transfer.close()
                 }
                 copy.delete()
+                mark(uploadId).delete()
                 val wanted = states.remove(uploadId)?.wanted ?: Wanted(request, queued.replaces, queued.sealedRequest)
                 log("uploaded")
                 afterUpload(checkNotNull(upload.fileId), upload, wanted)
@@ -342,6 +383,22 @@ class Drafts(
     private fun wantedOf(request: LocalUpload, queued: PendingUpload) =
         states[queued.uploadId]?.wanted ?: Wanted(request, queued.replaces, queued.sealedRequest)
 
+    /** A draft cut short lets go of the file it was to replace, and says so in its name; one that replaces nothing goes as it is. */
+    private suspend fun setAside(queued: PendingUpload, request: LocalUpload) {
+        lock.withLock {
+            val wanted = wantedOf(request, queued)
+            if (wanted.replaces != null) {
+                val aside = wanted.request.copy(name = DriveTree.unfinished(wanted.request.name))
+                val now = Wanted(aside, null, keys.local.sealUpload(queued.uploadId, aside))
+                state(queued.uploadId).wanted = now
+                if (queued.fileId == null) putWaiting(queued.uploadId, now) else requeue(queued.uploadId, now)
+                log("a file was cut short while it was written; it goes up beside the one it was to replace")
+            }
+            mark(queued.uploadId).delete()
+        }
+        changed()
+    }
+
     private suspend fun requeue(uploadId: String, wanted: Wanted) {
         val upload = index.uploads().find { it.uploadId == uploadId } ?: return
         if (upload.fileId == null) return
@@ -366,6 +423,9 @@ class Drafts(
 
         /** Ends the name of a copy of a vault's file while it is being made. */
         const val FILLING = ".filling"
+
+        /** Ends the name of a draft's mark. */
+        const val WRITING = ".writing"
     }
 }
 
