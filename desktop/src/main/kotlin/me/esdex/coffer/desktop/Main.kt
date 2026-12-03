@@ -29,7 +29,7 @@ import me.esdex.coffer.core.vault.VaultManager
 import me.esdex.coffer.desktop.drive.DriveMount
 import me.esdex.coffer.desktop.drive.PreviewSweeper
 import me.esdex.coffer.desktop.drive.RecentFiles
-import me.esdex.coffer.desktop.index.desktopVaultIndex
+import me.esdex.coffer.desktop.index.openOrRebuildIndex
 import me.esdex.coffer.desktop.keyring.Keyring
 import me.esdex.coffer.desktop.keyring.KeyringException
 import me.esdex.coffer.desktop.network.NetworkWatch
@@ -153,7 +153,7 @@ fun main() {
     exitProcess(0)
 }
 
-/** The index, under its key from the keyring; a key the keyring lost means an index rebuilt from Saved Messages. */
+/** The index, under its key from the keyring; a key the keyring lost or spoilt means an index rebuilt from Saved Messages. */
 private fun openIndex(secrets: DesktopSecrets): RoomVaultIndex {
     val file = File(dataDir(), "index.db")
     val key = secrets.indexKey() ?: run {
@@ -161,7 +161,7 @@ private fun openIndex(secrets: DesktopSecrets): RoomVaultIndex {
         secrets.resetIndexKey()
         checkNotNull(secrets.indexKey()) { "no key for the index" }
     }
-    return desktopVaultIndex(file, key).also { key.fill(0) }
+    return openOrRebuildIndex(file, key).also { key.fill(0) }
 }
 
 /** The tray's actions, made once: the menu is compared with what it showed to tell whether it changed. */

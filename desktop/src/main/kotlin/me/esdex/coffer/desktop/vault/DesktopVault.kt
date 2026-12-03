@@ -32,6 +32,7 @@ import me.esdex.coffer.core.vault.VaultStore
 import me.esdex.coffer.desktop.DesktopSecrets
 import me.esdex.coffer.desktop.drive.DriveTree
 import me.esdex.coffer.desktop.drive.OpenFile
+import me.esdex.coffer.desktop.index.unreadableIndex
 import java.io.File
 
 /**
@@ -45,7 +46,7 @@ class DesktopVault(
     private val telegram: Telegram,
     private val secrets: DesktopSecrets,
     val index: RoomVaultIndex,
-    dataDir: File,
+    private val dataDir: File,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val store = VaultStore(File(dataDir, "vault"), secrets)
@@ -240,6 +241,7 @@ class DesktopVault(
     private suspend fun forget() {
         close()
         index.clear()
+        unreadableIndex(File(dataDir, "index.db")).let { old -> listOf("", "-wal").forEach { File(old.path + it).delete() } }
         // Files written and not uploaded are plain copies: none outlives the vault (as audit 1, M10 on the phone).
         draftsDir.deleteRecursively()
         runCatching { secrets.forgetMaster() }

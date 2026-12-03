@@ -87,6 +87,30 @@ class DesktopVaultIndexTest : VaultIndexContract() {
         assertTrue(out, out.lines().any { it.trim() == "12345" })
     }
 
+    private fun openOrRebuild(file: File, with: ByteArray) = openOrRebuildIndex(file, with).also { opened += it }
+
+    @Test
+    fun anIndexTheKeyringsKeyDoesNotOpenIsRebuiltAndTheOldOneKept() {
+        val file = written()
+        val before = file.readBytes()
+        val other = ByteArray(32).also(SecureRandom()::nextBytes)
+        runBlocking {
+            val index = openOrRebuild(file, other)
+            assertEquals("empty", emptyList<Any>(), index.files())
+            index.putFile(A, 7, 1, byteArrayOf(1), FileStatus.READY)
+        }
+        assertEquals("kept as it was", before.toList(), unreadableIndex(file).readBytes().toList())
+        assertEquals("the new one stays", 7L, runBlocking { openOrRebuild(file, other).file(A)?.plainSize })
+        assertEquals("the old one opens with its key", 12345L, runBlocking { open(unreadableIndex(file)).file(A)?.plainSize })
+    }
+
+    @Test
+    fun anIndexItsKeyOpensIsLeftAlone() {
+        val file = written()
+        assertEquals(12345L, runBlocking { openOrRebuild(file, key).file(A)?.plainSize })
+        assertFalse(unreadableIndex(file).exists())
+    }
+
     private fun tool(name: String) = System.getenv("PATH").orEmpty().split(File.pathSeparator).any { File(it, name).canExecute() }
 
     /** Runs [command] with [input] on standard input; the exit code and everything it printed. */
