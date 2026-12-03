@@ -230,6 +230,31 @@ class VaultDriveTest {
         assertEquals(setOf("Docs", "small.txt"), names())
     }
 
+    @Test
+    fun theMountPointGoesWithTheDriveSoNothingIsSavedThere() {
+        // A shell standing in it keeps the drive busy, as a file manager or an editor does.
+        val inside = ProcessBuilder("sh", "-c", "echo in; sleep 20").directory(at.toFile()).start()
+        try {
+            assertEquals("in", inside.inputStream.bufferedReader().readLine())
+            mounted.close()
+            assertFalse("still there", Files.exists(at))
+            assertTrue("saved", runCatching { Files.write(at.resolve("small.txt"), small) }.isFailure)
+        } finally {
+            inside.descendants().forEach { it.destroyForcibly() }
+            inside.destroyForcibly()
+        }
+    }
+
+    @Test
+    fun aMountPointWithSomethingInItIsLeft() {
+        mounted.close()
+        Files.createDirectory(at)
+        val file = Files.write(at.resolve("theirs.txt"), small)
+        VaultDrive.removeMountPoint(at)
+        assertArrayEquals(small, Files.readAllBytes(file))
+        Files.delete(file)
+    }
+
     private fun assertReadOnly(write: () -> Unit) {
         try {
             write()

@@ -351,11 +351,20 @@ class VaultDrive private constructor(
                 drive.closeAll()
             } finally {
                 fuse.close()
+                removeMountPoint(at)
             }
         }
     }
 
     companion object {
+        /**
+         * The folder a drive was mounted on goes with it, if it is empty: left there, an editor still open after a lock
+         * saved its file into it, plain, and the next mount hid it (audit 4, D4-4).
+         */
+        fun removeMountPoint(at: Path) {
+            runCatching { Files.deleteIfExists(at) }.onFailure { log("removing the mount point failed (${it.javaClass.simpleName})") }
+        }
+
         private val WRITES = setOf(StandardOpenOption.WRITE, StandardOpenOption.APPEND, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.CREATE, StandardOpenOption.CREATE_NEW)
         private const val BLOCK = 4096L
 
@@ -369,7 +378,12 @@ class VaultDrive private constructor(
             val builder = Fuse.builder()
             val drive = VaultDrive(builder.errno(), tree, open, edits, space)
             val fuse = builder.build(drive)
-            fuse.mount("coffer", at, "-ofsname=coffer", "-osubtype=coffer")
+            try {
+                fuse.mount("coffer", at, "-ofsname=coffer", "-osubtype=coffer")
+            } catch (e: Exception) {
+                removeMountPoint(at)
+                throw e
+            }
             return Mounted(fuse, drive, at)
         }
     }

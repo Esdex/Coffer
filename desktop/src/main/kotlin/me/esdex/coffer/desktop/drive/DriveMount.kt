@@ -34,6 +34,7 @@ class DriveMount(
     fun follow() {
         // Left by a crash: the drive is not there yet.
         quietly("taking the drive out of Places") { places.remove() }
+        VaultDrive.removeMountPoint(at)
         scope.launch {
             vault.keys.map { it != null }.distinctUntilChanged().collect { unlocked -> if (unlocked) mount() else unmount() }
         }
