@@ -138,7 +138,10 @@ class Drafts(
         val request = LocalUpload(file(uploadId).toURI().toString(), name, mimeOf(name), folderId)
         putWaiting(uploadId, Wanted(request, replaces, keys.local.sealUpload(uploadId, request)))
         // After the queue knows it: cut in between, an upload with no copy is taken back, where a copy in no queue would stay.
-        if (content != null) Files.move(content.toPath(), file(uploadId).toPath(), StandardCopyOption.ATOMIC_MOVE)
+        if (content != null) {
+            Files.move(content.toPath(), file(uploadId).toPath(), StandardCopyOption.ATOMIC_MOVE)
+            syncFolder()
+        }
         handle(uploadId, write = true, truncate = false, writing = content == null && replaces != null)
     }.also { changed() }
 
@@ -147,19 +150,27 @@ class Drafts(
      * folder: its content is copied out first, unless [truncate] would empty it anyway. Only a whole copy becomes a
      * draft: one cut short by a broken connection went up and took the file's place (audit 4, D4-2).
      */
-    suspend fun edit(fileId: Id, truncate: Boolean): OpenFile {
+    suspend fun edit(fileId: Id, truncate: Boolean): OpenFile = editing.computeIfAbsent(fileId) { Mutex() }.withLock {
+        // Opened twice at once: the second waited for the first one's copy, and opens that draft rather than a second
+        // one, which made two files of one name (audit 4, IND1-19).
+        index.uploads().firstOrNull { it.replaces == fileId && file(it.uploadId).exists() }?.let { draft ->
+            takeBack(draft.uploadId)
+            return@withLock handle(draft.uploadId, write = true, truncate = truncate)
+        }
         val indexed = checkNotNull(index.file(fileId)) { "the file is gone" }
         val meta = checkNotNull(keys.local.openFileMeta(fileId, indexed.sealedMeta)) { "the file does not open" }
-        if (truncate) return create(meta.folderId, meta.name, replaces = fileId)
+        if (truncate) return@withLock create(meta.folderId, meta.name, replaces = fileId)
         dir.mkdirs()
         val copy = File(dir, newId() + FILLING)
         try {
             copyOut(indexed, copy)
-            return create(meta.folderId, meta.name, replaces = fileId, content = copy)
+            create(meta.folderId, meta.name, replaces = fileId, content = copy)
         } finally {
             copy.delete()
         }
     }
+
+    private val editing = ConcurrentHashMap<Id, Mutex>()
 
     /** All of [file] into [to]; a lock cuts it off, as it does a read. */
     private suspend fun copyOut(file: IndexedFile, to: File) {
@@ -176,12 +187,21 @@ class Drafts(
                         out.write(buffer, 0, n)
                         at += n
                     }
+                    // On the disk before it is renamed into a draft: after a power cut a copy that is there but short
+                    // would have taken the file's place (audit 4, IND1-5).
+                    out.fd.sync()
                 }
             }
         } finally {
             buffer.fill(0)
             transfer.close()
         }
+    }
+
+    /** The folder's entries on the disk: a rename is not, until then. */
+    private fun syncFolder() {
+        runCatching { FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { it.force(true) } }
+            .onFailure { log("syncing the drafts' folder failed (${it.javaClass.simpleName})") }
     }
 
     private fun newId() = Id.random(keys.sodium).toByteArray().joinToString("") { "%02x".format(it) }

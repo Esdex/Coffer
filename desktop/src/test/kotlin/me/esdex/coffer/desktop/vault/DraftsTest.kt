@@ -332,4 +332,36 @@ class DraftsTest {
         assertEquals(setOf("doc.bin"), there.keys)
         assertArrayEquals(byteArrayOf(1, 2, 3), there["doc.bin"])
     }
+
+    @Test
+    fun aFileOpenedForWritingTwiceAtOnceGetsOneDraft() = runBlocking {
+        val bytes = Random(5).nextBytes(3 * 1024 * 1024)
+        withDoc(bytes).lock()
+        val reading = CompletableDeferred<Unit>()
+        val go = CompletableDeferred<Unit>()
+        val slow = object : StorageBackend by storage {
+            override suspend fun openBlob(id: MessageId, offset: Long, length: Long, onProgress: (Progress) -> Unit): InputStream {
+                reading.complete(Unit)
+                go.await()
+                return storage.openBlob(id, offset, length, onProgress)
+            }
+        }
+        val session = unlock(slow)
+        val doc = session.file("/doc.bin")
+        val first = async(Dispatchers.IO) { session.writer.editFile(doc, truncate = false) }
+        reading.await()
+        val second = async(Dispatchers.IO) { session.writer.editFile(doc, truncate = false) }
+        delay(300)
+        go.complete(Unit)
+        val a = first.await()
+        val b = second.await()
+        assertEquals("one draft", 1, index.uploads().size)
+        b.write!!(bytes.size.toLong(), byteArrayOf(1), 1)
+        a.close()
+        b.close()
+        settled(session)
+        val there = elsewhere(session)
+        assertEquals(setOf("doc.bin"), there.keys)
+        assertArrayEquals(bytes + byteArrayOf(1), there["doc.bin"])
+    }
 }
